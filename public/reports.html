@@ -159,7 +159,8 @@
         if (shop) q.set('shop', shop);
         if (host) q.set('host', host);
         const qs = q.toString();
-        return qs ? `${path}?${qs}` : path;
+        // Report URLs already carry ?month=, so add shop/host with & there.
+        return qs ? `${path}${path.includes('?') ? '&' : '?'}${qs}` : path;
     }
 
     // Preserve shop/host so navigating back into the tabbed dashboard stays embedded.
