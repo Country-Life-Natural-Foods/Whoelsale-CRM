@@ -104,6 +104,7 @@
         </div>
     </div>
 
+    <p class="text-xs text-zinc-500 mb-2 no-print">To credit orders placed before a rep was assigned, use <span class="font-medium">Change start date</span> on the company. It's listed on the report for the month the rep was assigned (or any later month).</p>
     <div class="bg-white rounded-xl border border-zinc-200 overflow-hidden print-card" id="report-table">
         <div class="divide-y divide-zinc-200" id="report-list"></div>
     </div>
@@ -124,12 +125,31 @@
     </div>
 </div>
 
+<!-- Change commission start date (managers; backdate an assignment) -->
+<div id="start-date-modal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 no-print">
+    <div class="bg-white rounded-lg max-w-sm w-full p-6 shadow-xl">
+        <h3 class="text-lg font-bold mb-1">Change commission start date</h3>
+        <p class="text-sm text-zinc-600 mb-1" id="start-date-company"></p>
+        <p class="text-xs text-zinc-500 mb-4" id="start-date-current"></p>
+        <label for="start-date-input" class="block text-xs font-medium text-zinc-600 mb-1">New start date</label>
+        <input id="start-date-input" type="date" class="w-full px-3 py-2 border border-zinc-200 rounded-md text-sm focus:ring-2 focus:ring-[#008060] focus:border-[#008060] outline-none"/>
+        <p class="text-xs text-zinc-500 mt-2">Orders from the start of this day (UTC) count toward the rep's commission. Your name and today's date are saved with the change and shown on this report.</p>
+        <p class="text-xs text-red-600 mt-2 hidden" id="start-date-error"></p>
+        <div class="flex gap-2 mt-6">
+            <button onclick="closeStartDateModal()" class="flex-1 px-4 py-2 border border-zinc-200 rounded-md text-sm font-medium hover:bg-zinc-50">Cancel</button>
+            <button id="start-date-save" onclick="submitStartDate()" class="flex-1 px-4 py-2 bg-[#008060] text-white rounded-md text-sm font-medium hover:bg-[#00654b]">Save</button>
+        </div>
+    </div>
+</div>
+
 <script type="module" src="/shopify-session-bootstrap.js"></script>
 <script src="/page-progress.js"></script>
 <script src="/app-data-cache.js"></script>
 <script>
     let toastHideTimer = null;
     let pinGateMode = null; // 'set' | 'verify'
+    let startDateTarget = null; // { companyId, companyName, staffId, repName, assignedAt }
+    let lastReport = null;
 
     function apiUrl(path) {
         const params = new URLSearchParams(window.location.search);
@@ -222,14 +242,20 @@
             `Rates shown are each rep's commission tier as of right now, not a historical snapshot of ${data.period.label}. ` +
             `If a rate changed after ${data.period.label} closed, this report uses the new rate — confirm the % below matches what should apply before paying out.`;
 
+        lastReport = data;
         const list = document.getElementById('report-list');
-        list.innerHTML = data.reps.map((rep) => {
+        list.innerHTML = data.reps.map((rep, repIndex) => {
             const companyRows = rep.companies.length > 0 ? `
                 <div class="mt-3 pt-3 border-t border-zinc-100 space-y-1.5">
-                    ${rep.companies.map((c) => `
-                        <div class="flex justify-between items-center text-xs">
-                            <span class="text-zinc-600">${escapeHtml(c.companyName || 'Unknown company')}${c.assignedAt ? ` <span class="text-zinc-400">· since ${new Date(c.assignedAt).toLocaleDateString()}</span>` : ''}</span>
-                            <span class="font-medium text-zinc-900 flex-shrink-0 ml-2">$${c.revenue.toFixed(2)} <span class="text-emerald-600">(+$${c.commission.toFixed(2)})</span></span>
+                    ${rep.companies.map((c, companyIndex) => `
+                        <div class="text-xs">
+                            <div class="flex justify-between items-center">
+                                <span class="text-zinc-600">${escapeHtml(c.companyName || 'Unknown company')}${c.assignedAt ? ` <span class="text-zinc-400">· since ${escapeHtml(formatUtcDate(c.assignedAt))}</span>` : ''}
+                                    <button type="button" onclick="openStartDateModal(${repIndex}, ${companyIndex})" class="no-print ml-1 text-[#008060] hover:underline">Change start date</button>
+                                </span>
+                                <span class="font-medium text-zinc-900 flex-shrink-0 ml-2">$${c.revenue.toFixed(2)} <span class="text-emerald-600">(+$${c.commission.toFixed(2)})</span></span>
+                            </div>
+                            ${startDateChangeLine(c.startDateChange)}
                         </div>
                     `).join('')}
                 </div>
@@ -254,6 +280,98 @@
                 </div>
             `;
         }).join('') || `<p class="p-6 text-sm text-zinc-400 text-center">No staff on record.</p>`;
+    }
+
+    // Assignment dates are UTC instants (a changed start date is 00:00 UTC),
+    // so show the UTC day; local time would show the day before in the US.
+    function formatUtcDate(iso) {
+        if (!iso) return '';
+        return new Date(iso).toLocaleDateString(undefined, { timeZone: 'UTC' });
+    }
+
+    function startDateChangeLine(change) {
+        if (!change) return '';
+        const was = change.originalFrom ? ` (was ${escapeHtml(formatUtcDate(change.originalFrom))})` : '';
+        const more = change.changeCount > 1 ? ` · changed ${change.changeCount} times` : '';
+        return `<p class="text-[11px] text-amber-700 mt-0.5">Start date set to ${escapeHtml(formatUtcDate(change.to))}${was} by ${escapeHtml(change.byName || 'Unknown')} on ${escapeHtml(formatUtcDate(change.at))}${more}</p>`;
+    }
+
+    function openStartDateModal(repIndex, companyIndex) {
+        const rep = lastReport?.reps?.[repIndex];
+        const company = rep?.companies?.[companyIndex];
+        if (!rep || !company) return;
+        startDateTarget = {
+            companyId: company.companyId,
+            companyName: company.companyName,
+            staffId: rep.staffId,
+            repName: rep.name,
+            assignedAt: company.assignedAt,
+        };
+        document.getElementById('start-date-company').textContent = `${company.companyName || 'Unknown company'} · ${rep.name || 'Unknown rep'}`;
+        document.getElementById('start-date-current').textContent = company.assignedAt
+            ? `Current start date: ${formatUtcDate(company.assignedAt)}`
+            : 'No start date on record.';
+        const input = document.getElementById('start-date-input');
+        input.value = company.assignedAt ? new Date(company.assignedAt).toISOString().slice(0, 10) : '';
+        input.max = new Date().toISOString().slice(0, 10);
+        document.getElementById('start-date-error').classList.add('hidden');
+        document.getElementById('start-date-modal').classList.remove('hidden');
+        setTimeout(() => input.focus(), 50);
+    }
+
+    function closeStartDateModal() {
+        document.getElementById('start-date-modal').classList.add('hidden');
+        startDateTarget = null;
+    }
+
+    async function submitStartDate() {
+        if (!startDateTarget) return;
+        const errorEl = document.getElementById('start-date-error');
+        const saveBtn = document.getElementById('start-date-save');
+        errorEl.classList.add('hidden');
+        const startDate = document.getElementById('start-date-input').value;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+            errorEl.textContent = 'Pick a date.';
+            errorEl.classList.remove('hidden');
+            return;
+        }
+        const target = startDateTarget;
+        saveBtn.disabled = true;
+        setLoading(true, 'Saving start date');
+        try {
+            const res = await window.shopifyApiFetch(
+                apiUrl(`/api/companies/${encodeURIComponent(target.companyId)}/assignment/start-date`),
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ startDate, expectedStaffId: target.staffId }),
+                },
+            );
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                window.pageProgress.fail();
+                if (data.code === 'PIN_REQUIRED' || data.code === 'PIN_NOT_SET') {
+                    closeStartDateModal();
+                    openPinGateModal(data.code === 'PIN_NOT_SET' ? 'set' : 'verify');
+                    return;
+                }
+                errorEl.textContent = data.error || 'Could not save the start date.';
+                errorEl.classList.remove('hidden');
+                return;
+            }
+            setLoading(false);
+            closeStartDateModal();
+            // Reports, Commissions tab and Customers all show this date.
+            ['/api/reports', '/api/commissions', '/api/companies'].forEach((prefix) => window.AppDataCache?.invalidatePrefix(prefix));
+            showToast(`Start date for ${target.companyName || 'the company'} is now ${startDate}.`, 'success');
+            await loadReport();
+        } catch (e) {
+            window.pageProgress.fail();
+            errorEl.textContent = e.message;
+            errorEl.classList.remove('hidden');
+        } finally {
+            saveBtn.disabled = false;
+        }
     }
 
     async function loadReport() {

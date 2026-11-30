@@ -43,7 +43,7 @@ curl -H "Authorization: Bearer $REPORTING_API_KEY" \
 | `/analytics/summary` | `start`, `end` | Revenue, orders, active companies, AOV, same dates last year, % change |
 | `/analytics/trend` | `start`, `end`, `period=day\|week\|month` | Revenue and orders per bucket |
 | `/staff` | | Reps/managers: name, email, role, commission tier |
-| `/commissions` | `month=YYYY-MM` (default last closed month) | Per rep: tier, each company's revenue + commission, totals. Same numbers as the Reports page. |
+| `/commissions` | `month=YYYY-MM` (default last closed month) | Per rep: tier, each company's revenue + commission, totals. Same numbers as the Reports page. Each company carries `assignedAt` and `startDateChange` (null, or the latest manager change: `from`, `to`, `byStaffId`, `byName`, `at`, `originalFrom`, `changeCount`). |
 | `/commissions/monthly` | `months` (default 12, max 36) | Per rep revenue + commission per trailing month (current month in progress) |
 
 Paging: when `meta.nextCursor` is not null, call again with `?cursor=<value>` (and the same filters). It's `null` on the last page.
