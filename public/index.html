@@ -1773,7 +1773,7 @@
                         return `
                         <div class="flex justify-between items-start text-xs gap-3">
                             <div class="min-w-0">
-                                <span class="text-zinc-600">${c.companyName || 'Unknown company'}${c.assignedAt ? ` <span class="text-zinc-400">· since ${new Date(c.assignedAt).toLocaleDateString()}</span>` : ''}</span>
+                                <span class="text-zinc-600">${c.companyName || 'Unknown company'}${c.assignedAt ? ` <span class="text-zinc-400">· since ${new Date(c.assignedAt).toLocaleDateString(undefined, { timeZone: 'UTC' })}</span>` : ''}</span>
                                 ${contactLine}
                             </div>
                             <span class="font-medium text-zinc-900 flex-shrink-0 text-right">

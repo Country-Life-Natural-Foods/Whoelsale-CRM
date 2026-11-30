@@ -51,6 +51,12 @@ const {
 } = require('../lib/reporting-api');
 const { createOAuthRouter, createTokenService, configureOAuthStore } = require('../lib/mcp-oauth');
 const { createMcpRouter } = require('../lib/mcp-server');
+const {
+  parseStartDate,
+  applyStartDateChange,
+  carryStartDateHistory,
+  latestStartDateChange,
+} = require('../lib/assignment-start-date');
 
 applyShopifyDeploymentEnv();
 
@@ -692,6 +698,32 @@ const getCompanyAssignedStaffId = async (client, companyId) => {
   return assigned?.staffId || null;
 };
 
+// Same read plus the metafield's updatedAt, which stands in for `assignedAt`
+// on assignments saved before that field existed (see enrichCompany).
+const getCompanyAssignmentRecord = async (client, companyId) => {
+  const query = `
+    query getCompanyAssignmentRecord($id: ID!) {
+      company(id: $id) {
+        id
+        metafield(namespace: "clnf", key: "assigned_staff") {
+          value
+          updatedAt
+          compareDigest
+        }
+      }
+    }
+  `;
+  const data = await shopifyGraphql(client, query, { id: companyId }, 'fetch company assignment record');
+  const metafield = data?.company?.metafield;
+  let assigned = null;
+  try {
+    assigned = metafield?.value ? JSON.parse(metafield.value) || null : null;
+  } catch (e) {
+    assigned = null;
+  }
+  return { assigned, updatedAt: metafield?.updatedAt || null, compareDigest: metafield?.compareDigest || null };
+};
+
 const companyMetafieldDefinitions = new Map([
   ['crm_notes', 'CRM notes'],
   ['sample_box', 'Sample box'],
@@ -750,6 +782,8 @@ async function ensureCompanyMetafieldDefinition(client, key) {
 
 // Metafields are written via the resource-agnostic metafieldsSet mutation.
 // (companyUpdate's CompanyInput no longer accepts an `id` or `metafields` field.)
+// `compareDigest` (optional, per value) makes Shopify refuse the write when
+// the metafield changed since it was read; that throws with code STALE_OBJECT.
 const setCompanyMetafields = async (client, companyId, values) => {
   await Promise.all(values.map(({ key }) => ensureCompanyMetafieldDefinition(client, key)));
   const mutation = `
@@ -763,24 +797,28 @@ const setCompanyMetafields = async (client, companyId, values) => {
         userErrors {
           field
           message
+          code
         }
       }
     }
   `;
 
   const data = await shopifyGraphql(client, mutation, {
-    metafields: values.map(({ key, value }) => ({
+    metafields: values.map(({ key, value, compareDigest }) => ({
       ownerId: companyId,
       namespace: 'clnf',
       key,
       type: 'json',
       value,
+      ...(compareDigest ? { compareDigest } : {}),
     })),
   }, `set company metafields ${values.map(({ key }) => key).join(', ')}`);
 
   const userErrors = data?.metafieldsSet?.userErrors;
   if (userErrors && userErrors.length > 0) {
-    throw new Error(userErrors.map((e) => e.message).join('; '));
+    const error = new Error(userErrors.map((e) => e.message).join('; '));
+    if (userErrors.some((e) => e.code === 'STALE_OBJECT')) error.code = 'STALE_OBJECT';
+    throw error;
   }
 };
 
@@ -2236,6 +2274,9 @@ app.post('/api/companies/:companyId/assignment', validateAuthenticatedSession, a
         ? currentAssignment.assignedAt
         : new Date().toISOString();
       assignedStaff = { staffId: staffRecord.id, name: staffRecord.name, email: staffRecord.email, assignedAt };
+      // Keep a manager's start-date audit trail when the same rep is re-saved
+      // (the date itself is kept above); a new rep starts with no history.
+      Object.assign(assignedStaff, carryStartDateHistory(currentAssignment, staffId));
     }
 
     if (!isUserManager) {
@@ -2274,6 +2315,94 @@ app.post('/api/companies/:companyId/assignment', validateAuthenticatedSession, a
       return sendShopifyApiError(res, error);
     }
     console.error('POST /api/companies/:companyId/assignment', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Manager-only: move a rep's commission start date (Isaac, 2026-11-29), e.g.
+// to credit an order a new account placed a few days before it was assigned.
+// Same gate as Reports (manager + own 4-digit code this session), since it
+// changes pay. Every change is recorded on the assignment (who, when, old
+// date, new date) and shown on the commission report. `expectedStaffId` is the
+// rep the manager was looking at, so a reassignment in between can't move the
+// wrong rep's date.
+app.post('/api/companies/:companyId/assignment/start-date', validateAuthenticatedSession, async (req, res) => {
+  try {
+    const user = await getCurrentUser(req, res);
+    if (!(await isManager(user))) {
+      return res.status(403).json({ error: 'Only managers can change a commission start date.' });
+    }
+    const ownStaff = user?.shopifyUserId ? await staffStore.findByShopifyUserId(user.shopifyUserId) : null;
+    if (!ownStaff) {
+      return res.status(403).json({ error: 'Ask a manager to add you as staff before changing start dates.' });
+    }
+    if (req.session?.commissionsUnlockedFor !== ownStaff.id) {
+      const pinInfo = await staffStore.getPinInfo(ownStaff.id);
+      return res.status(403).json({
+        error: pinInfo?.pinHash ? 'Enter your 4-digit code first.' : 'Set a 4-digit code first.',
+        code: pinInfo?.pinHash ? 'PIN_REQUIRED' : 'PIN_NOT_SET',
+      });
+    }
+
+    const client = await getGraphqlClient(req, res);
+    if (!client) return res.status(401).json({ error: 'Unauthorized' });
+
+    const companyId = decodeRouteParam(req.params.companyId);
+    const { startDate, expectedStaffId } = req.body || {};
+    const parsed = parseStartDate(startDate);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    const { assigned: currentAssignment, updatedAt, compareDigest } = await getCompanyAssignmentRecord(client, companyId);
+    if (!expectedStaffId || !currentAssignment?.staffId || currentAssignment.staffId !== expectedStaffId) {
+      return res.status(409).json({
+        error: 'This company\'s rep has changed since the report loaded. Reload and try again.',
+        code: 'ASSIGNMENT_CHANGED',
+      });
+    }
+
+    const result = applyStartDateChange(currentAssignment, {
+      startDateIso: parsed.iso,
+      by: ownStaff,
+      fallbackAssignedAt: updatedAt,
+    });
+    if (result.error) return res.status(result.status || 400).json({ error: result.error });
+
+    // compareDigest: if someone reassigns the company between our read and
+    // this write, Shopify refuses it instead of us writing the old rep back.
+    try {
+      await setCompanyMetafields(client, companyId, [{
+        key: 'assigned_staff',
+        value: JSON.stringify(result.assignedStaff),
+        compareDigest,
+      }]);
+    } catch (err) {
+      if (err.code === 'STALE_OBJECT') {
+        return res.status(409).json({
+          error: 'This company\'s assignment changed while saving. Reload and try again.',
+          code: 'ASSIGNMENT_CHANGED',
+        });
+      }
+      throw err;
+    }
+    console.log(`[commissions] start date for ${companyId} changed by staff ${ownStaff.id}: ${result.assignedStaff.assignedAtChanges[0].from} -> ${parsed.iso}`);
+
+    const shopId = res.locals.shopify?.session?.shop || 'unknown';
+    commissionCache.clear(shopId);
+    const assignmentShop = shopFromClient(client);
+    if (assignmentShop && companyMetrics.enabled) {
+      try {
+        await companyMetrics.patchCompanySnapshotAssignment(assignmentShop, companyId, result.assignedStaff);
+      } catch (err) {
+        console.error('[commissions] patching company snapshot failed', err);
+      }
+    }
+
+    res.json({ success: true, assignedStaff: result.assignedStaff });
+  } catch (error) {
+    if (error instanceof GraphqlQueryError || error instanceof HttpResponseError) {
+      return sendShopifyApiError(res, error);
+    }
+    console.error('POST /api/companies/:companyId/assignment/start-date', error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -2586,6 +2715,7 @@ function aggregateCommissionsFromJobs(commissionJobs, lifetimeRevenues, monthRev
       lifetimeRevenue,
       lifetimeCommission,
       assignedAt: assigned.assignedAt || null,
+      startDateChange: latestStartDateChange(assigned),
       lastOrderDate: company.performance?.lastOrderDate,
     });
 
@@ -2708,6 +2838,8 @@ async function computeCommissionReport(client, monthParam, onProgress) {
       revenue,
       commission,
       assignedAt: job.assigned.assignedAt || null,
+      // Shown on the report so finance sees when a manager moved the date.
+      startDateChange: latestStartDateChange(job.assigned),
     });
     job.rep.totalRevenue += revenue;
     job.rep.totalCommission += commission;
@@ -2836,11 +2968,12 @@ app.get('/api/reports/commissions/export.csv', validateAuthenticatedSession, asy
     const rows = [
       [`Note: Commission Rate % reflects each rep's tier as of ${new Date().toLocaleDateString('en-US')}, not necessarily what was in effect during ${report.period.label}.`],
       [],
-      ['Rep', 'Email', 'Company', 'Revenue', 'Commission Rate %', 'Commission Owed', 'Assigned Since'],
+      ['Rep', 'Email', 'Company', 'Revenue', 'Commission Rate %', 'Commission Owed', 'Assigned Since', 'Start Date Changed By', 'Changed On', 'Original Start Date'],
     ];
+    const csvDate = (iso) => (iso ? new Date(iso).toLocaleDateString('en-US', { timeZone: 'UTC' }) : '');
     for (const rep of report.reps) {
       if (rep.companies.length === 0) {
-        rows.push([rep.name, rep.email, '(no companies assigned)', '0.00', rep.commissionTier, '0.00', '']);
+        rows.push([rep.name, rep.email, '(no companies assigned)', '0.00', rep.commissionTier, '0.00', '', '', '', '']);
       } else {
         for (const c of rep.companies) {
           rows.push([
@@ -2850,13 +2983,16 @@ app.get('/api/reports/commissions/export.csv', validateAuthenticatedSession, asy
             c.revenue.toFixed(2),
             rep.commissionTier,
             c.commission.toFixed(2),
-            c.assignedAt ? new Date(c.assignedAt).toLocaleDateString('en-US') : '',
+            csvDate(c.assignedAt),
+            c.startDateChange?.byName || '',
+            csvDate(c.startDateChange?.at),
+            csvDate(c.startDateChange?.originalFrom),
           ]);
         }
       }
-      rows.push([`${rep.name} — Total`, '', '', rep.totalRevenue.toFixed(2), '', rep.totalCommission.toFixed(2), '']);
+      rows.push([`${rep.name} — Total`, '', '', rep.totalRevenue.toFixed(2), '', rep.totalCommission.toFixed(2), '', '', '', '']);
     }
-    rows.push(['GRAND TOTAL', '', '', report.totals.totalRevenue.toFixed(2), '', report.totals.totalCommission.toFixed(2), '']);
+    rows.push(['GRAND TOTAL', '', '', report.totals.totalRevenue.toFixed(2), '', report.totals.totalCommission.toFixed(2), '', '', '', '']);
 
     const csv = rows.map((row) => row.map(csvField).join(',')).join('\r\n');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
