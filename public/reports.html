@@ -148,6 +148,11 @@
 <script>
     let toastHideTimer = null;
     let pinGateMode = null; // 'set' | 'verify'
+    // True while the report loads right after a code was accepted. If the server
+    // still asks for the code then, the unlock was not remembered: say so
+    // instead of silently reopening the prompt in an endless loop.
+    let pinJustVerified = false;
+    const PIN_NOT_REMEMBERED_MSG = 'Your code was accepted, but this browser did not keep it. Reload the page and try once more; if it keeps asking, tell an admin.';
     let startDateTarget = null; // { companyId, companyName, staffId, repName, assignedAt }
     let lastReport = null;
 
@@ -396,6 +401,10 @@
                 window.AppDataCache?.invalidate(url);
                 window.pageProgress.fail();
                 if (data.code === 'PIN_REQUIRED' || data.code === 'PIN_NOT_SET') {
+                    if (pinJustVerified) {
+                        showError(PIN_NOT_REMEMBERED_MSG);
+                        return;
+                    }
                     openPinGateModal(data.code === 'PIN_NOT_SET' ? 'set' : 'verify');
                     return;
                 }
@@ -484,7 +493,12 @@
                 return;
             }
             closePinGateModal();
-            await loadReport();
+            pinJustVerified = true;
+            try {
+                await loadReport();
+            } finally {
+                pinJustVerified = false;
+            }
         } catch (e) {
             window.pageProgress.fail();
             errorEl.textContent = e.message;
