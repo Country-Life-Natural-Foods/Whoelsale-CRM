@@ -582,6 +582,11 @@
     // Commissions show real pay figures, so this tab sits behind a personal
     // 4-digit code on top of normal Shopify login — see /api/commissions/access.
     let pinGateMode = null; // 'set' | 'verify'
+    // True while we load figures right after a code was accepted. If the server
+    // still says "enter your code" then, the unlock was not remembered; say so
+    // instead of silently reopening the prompt (which looks like an endless loop).
+    let pinJustVerified = false;
+    const PIN_NOT_REMEMBERED_MSG = 'Your code was accepted, but this browser did not keep it. Reload the page and try once more; if it keeps asking, tell an admin.';
 
     async function checkCommissionsAccess() {
         window.pageProgress.begin({ total: 1, label: 'Checking access' });
@@ -658,7 +663,12 @@
                 return;
             }
             closePinGateModal();
-            await loadCommissions();
+            pinJustVerified = true;
+            try {
+                await loadCommissions();
+            } finally {
+                pinJustVerified = false;
+            }
         } catch (e) {
             window.pageProgress.fail();
             errorEl.textContent = e.message;
@@ -1508,6 +1518,10 @@
                 if (data.code === 'PIN_REQUIRED' || data.code === 'PIN_NOT_SET') {
                     window.AppDataCache?.invalidate(url);
                     window.pageProgress.fail();
+                    if (pinJustVerified) {
+                        showError(PIN_NOT_REMEMBERED_MSG);
+                        return;
+                    }
                     openPinGateModal(data.code === 'PIN_NOT_SET' ? 'set' : 'verify');
                     return;
                 }

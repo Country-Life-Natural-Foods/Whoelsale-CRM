@@ -111,6 +111,11 @@
 <script type="module" src="/shopify-session-bootstrap.js"></script>
 <script>
     let pinGateMode = null; // 'set' | 'verify'
+    // True while the keys load right after a code was accepted. If the server
+    // still asks for the code then, the unlock was not remembered: say so
+    // instead of silently reopening the prompt in an endless loop.
+    let pinJustVerified = false;
+    const PIN_NOT_REMEMBERED_MSG = 'Your code was accepted, but this browser did not keep it. Reload the page and try once more; if it keeps asking, tell an admin.';
     let keys = null;
     let revealed = false;
 
@@ -195,6 +200,10 @@
             const data = await res.json().catch(() => ({}));
             if (res.status === 403) {
                 if (data.code === 'PIN_REQUIRED' || data.code === 'PIN_NOT_SET') {
+                    if (pinJustVerified) {
+                        showMessage('Code not remembered', PIN_NOT_REMEMBERED_MSG);
+                        return;
+                    }
                     openPinGate(data.code === 'PIN_NOT_SET' ? 'set' : 'verify');
                     return;
                 }
@@ -244,7 +253,12 @@
                 return;
             }
             document.getElementById('pin-gate-modal').classList.add('hidden');
-            await loadKeys();
+            pinJustVerified = true;
+            try {
+                await loadKeys();
+            } finally {
+                pinJustVerified = false;
+            }
         } catch (e) {
             errorEl.textContent = e.message;
             errorEl.classList.remove('hidden');

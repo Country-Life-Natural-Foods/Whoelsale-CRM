@@ -41,6 +41,7 @@ const {
 } = require('../lib/resolve-shopify-hostname');
 const { configureSessionStorage } = require('../lib/configure-session-storage');
 const { configureStaffStore } = require('../lib/staff-store');
+const { createCommissionsUnlock } = require('../lib/commissions-unlock');
 const { configureCompanyMetrics, normalizeShop } = require('../lib/company-metrics');
 const { shopifyGraphql, uniqueErrorMessages } = require('../lib/shopify-gql');
 const { createSidekickRouter } = require('../lib/sidekick');
@@ -607,6 +608,14 @@ const isManager = async (user) => {
   const staffRecord = await staffStore.findByShopifyUserId(user.shopifyUserId);
   return staffRecord?.role === 'manager';
 };
+
+// "Has this person entered their 4-digit code?" — remembered in the session
+// cookie AND server-side against their Shopify session, because the embedded
+// iframe's cookie is dropped by some browsers (see lib/commissions-unlock.js).
+const commissionsUnlock = createCommissionsUnlock({
+  staffStore,
+  decodeSessionToken: (token) => shopify.session.decodeSessionToken(token),
+});
 
 // CRM writes (notes, sample boxes) need a claimed staff record (Isaac,
 // 2026-11-11), so every note has a real author and only the team can write.
@@ -2133,6 +2142,7 @@ app.post('/api/staff', validateAuthenticatedSession, async (req, res) => {
     if (pin !== undefined && pin !== null && pin !== '') {
       const pinHash = await hashPin(String(pin));
       await staffStore.forceSetPin(record.id, pinHash);
+      await commissionsUnlock.revoke(record.id);
       record.hasPin = true;
     }
 
@@ -2336,7 +2346,7 @@ app.post('/api/companies/:companyId/assignment/start-date', validateAuthenticate
     if (!ownStaff) {
       return res.status(403).json({ error: 'Ask a manager to add you as staff before changing start dates.' });
     }
-    if (req.session?.commissionsUnlockedFor !== ownStaff.id) {
+    if (!(await commissionsUnlock.isUnlocked(req, ownStaff))) {
       const pinInfo = await staffStore.getPinInfo(ownStaff.id);
       return res.status(403).json({
         error: pinInfo?.pinHash ? 'Enter your 4-digit code first.' : 'Set a 4-digit code first.',
@@ -2421,7 +2431,7 @@ app.get('/api/commissions/access', validateAuthenticatedSession, async (req, res
     res.json({
       hasStaffRecord: true,
       hasPin: Boolean(pinInfo?.pinHash),
-      unlocked: req.session?.commissionsUnlockedFor === ownStaff.id,
+      unlocked: await commissionsUnlock.isUnlocked(req, ownStaff),
       locked: (pinInfo?.pinFailedAttempts || 0) >= PIN_MAX_ATTEMPTS,
     });
   } catch (error) {
@@ -2452,7 +2462,7 @@ app.post('/api/commissions/pin/set', validateAuthenticatedSession, async (req, r
       return res.status(409).json({ error: 'A code is already set. Ask a manager to reset it if you forgot yours.' });
     }
 
-    req.session.commissionsUnlockedFor = ownStaff.id;
+    await commissionsUnlock.markUnlocked(req, ownStaff);
     res.json({ success: true });
   } catch (error) {
     console.error('POST /api/commissions/pin/set', error);
@@ -2493,7 +2503,7 @@ app.post('/api/commissions/pin/verify', validateAuthenticatedSession, async (req
       });
     }
 
-    req.session.commissionsUnlockedFor = ownStaff.id;
+    await commissionsUnlock.markUnlocked(req, ownStaff);
     res.json({ success: true });
   } catch (error) {
     console.error('POST /api/commissions/pin/verify', error);
@@ -2540,7 +2550,7 @@ app.post('/api/commissions/pin/change', validateAuthenticatedSession, async (req
 
     const newPinHash = await hashPin(newPin);
     await staffStore.forceSetPin(ownStaff.id, newPinHash);
-    req.session.commissionsUnlockedFor = ownStaff.id;
+    await commissionsUnlock.markUnlocked(req, ownStaff);
     res.json({ success: true });
   } catch (error) {
     console.error('POST /api/commissions/pin/change', error);
@@ -2560,6 +2570,7 @@ app.post('/api/staff/:staffId/pin/reset', validateAuthenticatedSession, async (r
     if (!didReset) {
       return res.status(404).json({ error: 'Staff member not found.' });
     }
+    await commissionsUnlock.revoke(req.params.staffId);
     res.json({ success: true });
   } catch (error) {
     console.error('POST /api/staff/:staffId/pin/reset', error);
@@ -2745,7 +2756,7 @@ async function buildCommissionReport(req, res, monthParam, onProgress) {
   if (!ownStaff) {
     return { status: 403, error: 'Ask a manager to add you as staff before viewing reports.' };
   }
-  if (req.session?.commissionsUnlockedFor !== ownStaff.id) {
+  if (!(await commissionsUnlock.isUnlocked(req, ownStaff))) {
     const pinInfo = await staffStore.getPinInfo(ownStaff.id);
     return {
       status: 403,
@@ -2923,7 +2934,7 @@ app.get('/api/admin/api-keys', validateAuthenticatedSession, async (req, res) =>
     if (!ownStaff) {
       return res.status(403).json({ error: 'Ask a manager to add you as staff before viewing API keys.' });
     }
-    if (req.session?.commissionsUnlockedFor !== ownStaff.id) {
+    if (!(await commissionsUnlock.isUnlocked(req, ownStaff))) {
       const pinInfo = await staffStore.getPinInfo(ownStaff.id);
       return res.status(403).json({
         error: pinInfo?.pinHash ? 'Enter your 4-digit code to view API keys.' : 'Set a 4-digit code to view API keys.',
@@ -3038,7 +3049,7 @@ app.get('/api/commissions/monthly', validateAuthenticatedSession, async (req, re
     if (!ownStaff) {
       return res.status(403).json({ error: 'Ask a manager to add you as staff before viewing commissions.' });
     }
-    if (req.session?.commissionsUnlockedFor !== ownStaff.id) {
+    if (!(await commissionsUnlock.isUnlocked(req, ownStaff))) {
       const pinInfo = await staffStore.getPinInfo(ownStaff.id);
       return res.status(403).json({
         error: pinInfo?.pinHash ? 'Enter your 4-digit code to view commissions.' : 'Set a 4-digit code to view commissions.',
@@ -3177,7 +3188,7 @@ app.get('/api/commissions', validateAuthenticatedSession, async (req, res) => {
     if (!ownStaff) {
       return res.status(403).json({ error: 'Ask a manager to add you as staff before viewing commissions.' });
     }
-    if (req.session?.commissionsUnlockedFor !== ownStaff.id) {
+    if (!(await commissionsUnlock.isUnlocked(req, ownStaff))) {
       const pinInfo = await staffStore.getPinInfo(ownStaff.id);
       return res.status(403).json({
         error: pinInfo?.pinHash ? 'Enter your 4-digit code to view commissions.' : 'Set a 4-digit code to view commissions.',
@@ -3286,7 +3297,7 @@ app.get('/api/commissions/:staffId', validateAuthenticatedSession, async (req, r
     if (!ownStaff) {
       return res.status(403).json({ error: 'Ask a manager to add you as staff before viewing commissions.' });
     }
-    if (req.session?.commissionsUnlockedFor !== ownStaff.id) {
+    if (!(await commissionsUnlock.isUnlocked(req, ownStaff))) {
       const pinInfo = await staffStore.getPinInfo(ownStaff.id);
       return res.status(403).json({
         error: pinInfo?.pinHash ? 'Enter your 4-digit code to view commissions.' : 'Set a 4-digit code to view commissions.',
